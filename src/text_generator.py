@@ -1,37 +1,60 @@
 """Text Generation Module.
 
-This module provides text generation capabilities using
-various LLM providers.
+This module provides text generation on top of the OpenAI and
+Anthropic chat APIs.
 """
+
+from typing import Any
+
+SUPPORTED_PROVIDERS = ("openai", "anthropic")
+
+DEFAULT_MODELS = {
+    "openai": "gpt-4o-mini",
+    "anthropic": "claude-3-5-haiku-latest",
+}
+
+STORY_LENGTH_TOKENS = {"short": 500, "medium": 1500, "long": 3000}
 
 
 class TextGenerator:
     """Handles text generation with multiple LLM providers."""
 
-    def __init__(self, provider: str = "openai", model: str | None = None):
+    system_prompt: str | None = None
+
+    def __init__(
+        self,
+        provider: str = "openai",
+        model: str | None = None,
+        client: Any | None = None,
+    ):
         """Initialize the TextGenerator.
 
         Args:
             provider: LLM provider (openai, anthropic).
             model: Specific model name.
+            client: Optional pre-configured SDK client. When omitted, a client is
+                created on first use from the provider's API key environment variable.
         """
+        provider = provider.lower()
+        if provider not in SUPPORTED_PROVIDERS:
+            raise ValueError(f"Provider must be one of {SUPPORTED_PROVIDERS}")
         self.provider = provider
-        self.model = model or self._get_default_model(provider)
+        self.model = model or DEFAULT_MODELS[provider]
+        self._client = client
 
-    def _get_default_model(self, provider: str) -> str:
-        """Get default model for provider.
+    @property
+    def client(self) -> Any:
+        """Return the SDK client, creating it lazily."""
+        if self._client is None:
+            if self.provider == "openai":
+                import openai
 
-        Args:
-            provider: Provider name.
+                self._client = openai.OpenAI()
+            else:
+                import anthropic
 
-        Returns:
-            Default model name.
-        """
-        if provider == "openai":
-            return "gpt-4"
-        elif provider == "anthropic":
-            return "claude-3-opus-20240229"
-        return "gpt-4"
+                self._client = anthropic.Anthropic()
+        return self._client
 
     def generate(
         self, prompt: str, max_tokens: int = 1000, temperature: float = 0.7
@@ -46,39 +69,45 @@ class TextGenerator:
         Returns:
             Generated text.
         """
+        if not prompt.strip():
+            raise ValueError("Prompt must not be empty")
         if self.provider == "openai":
             return self._generate_openai(prompt, max_tokens, temperature)
-        elif self.provider == "anthropic":
-            return self._generate_anthropic(prompt, max_tokens, temperature)
-        return "[Generated text placeholder]"
+        return self._generate_anthropic(prompt, max_tokens, temperature)
 
     def _generate_openai(self, prompt: str, max_tokens: int, temperature: float) -> str:
-        """Generate using OpenAI API.
+        messages = []
+        if self.system_prompt:
+            messages.append({"role": "system", "content": self.system_prompt})
+        messages.append({"role": "user", "content": prompt})
 
-        Args:
-            prompt: Input prompt.
-            max_tokens: Max tokens.
-            temperature: Temperature.
-
-        Returns:
-            Generated text.
-        """
-        return f"[OpenAI response for: {prompt[:50]}...]"
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+        return (response.choices[0].message.content or "").strip()
 
     def _generate_anthropic(
         self, prompt: str, max_tokens: int, temperature: float
     ) -> str:
-        """Generate using Anthropic API.
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if self.system_prompt:
+            kwargs["system"] = self.system_prompt
 
-        Args:
-            prompt: Input prompt.
-            max_tokens: Max tokens.
-            temperature: Temperature.
-
-        Returns:
-            Generated text.
-        """
-        return f"[Anthropic response for: {prompt[:50]}...]"
+        response = self.client.messages.create(**kwargs)
+        text = "".join(
+            block.text
+            for block in response.content
+            if getattr(block, "type", None) == "text"
+        )
+        return text.strip()
 
     def generate_batch(self, prompts: list[str], max_tokens: int = 1000) -> list[str]:
         """Generate text for multiple prompts.
@@ -94,68 +123,52 @@ class TextGenerator:
 
 
 class StoryGenerator(TextGenerator):
-    """Specialized generator for story writing."""
+    """Specialized generator for creative writing."""
 
-    def __init__(self, provider: str = "openai"):
-        """Initialize StoryGenerator.
-
-        Args:
-            provider: LLM provider.
-        """
-        super().__init__(provider)
-        self.system_prompt = "You are a creative story writer."
+    system_prompt = "You are a creative story writer."
 
     def generate_story(self, premise: str, length: str = "medium") -> str:
-        """Generate a story from premise.
+        """Generate a story from a premise.
 
         Args:
             premise: Story premise.
-            length: Length category (short, medium, long).
+            length: Story length (short, medium, long).
 
         Returns:
             Generated story.
         """
-        length_map = {"short": 500, "medium": 1500, "long": 3000}
-        max_tokens = length_map.get(length, 1500)
-
+        max_tokens = STORY_LENGTH_TOKENS.get(length, STORY_LENGTH_TOKENS["medium"])
         prompt = f"Write a story based on this premise: {premise}"
         return self.generate(prompt, max_tokens=max_tokens)
 
 
 class CodeGenerator(TextGenerator):
-    """Specialized generator for code writing."""
+    """Specialized generator for code."""
 
-    def __init__(self, provider: str = "openai"):
-        """Initialize CodeGenerator.
-
-        Args:
-            provider: LLM provider.
-        """
-        super().__init__(provider)
-        self.system_prompt = "You are an expert programmer."
+    system_prompt = "You are an expert programmer."
 
     def generate_code(self, task: str, language: str = "python") -> str:
         """Generate code for a task.
 
         Args:
-            task: Coding task description.
+            task: Task description.
             language: Programming language.
 
         Returns:
             Generated code.
         """
         prompt = f"Write {language} code that: {task}"
-        return self.generate(prompt, max_tokens=2000)
+        return self.generate(prompt, max_tokens=2000, temperature=0.2)
 
 
 def create_generator(
     provider: str = "openai", model: str | None = None
 ) -> TextGenerator:
-    """Factory function to create generator.
+    """Create a text generator.
 
     Args:
         provider: LLM provider.
-        model: Optional model name.
+        model: Model name.
 
     Returns:
         TextGenerator instance.
